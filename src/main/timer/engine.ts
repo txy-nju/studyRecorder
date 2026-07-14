@@ -22,7 +22,10 @@ export class TimerEngine {
   private tagIds: number[] = [];
   private startTime: string | null = null;
   private pausedMs: number = 0; // Accumulated ms at last pause
+  private totalPausedMs: number = 0; // Total accumulated pause duration across all pauses
+  private pauseStartTime: number | null = null; // Timestamp when current pause began (ms)
   private intervalId: NodeJS.Timeout | null = null;
+  private idleCheckIntervalId: NodeJS.Timeout | null = null;
   private listeners: Map<TimerEventType, TimerEventCallback[]> = new Map();
   private sessionRepo: SessionRepository;
   private settingsRepo: SettingsRepository;
@@ -71,7 +74,7 @@ export class TimerEngine {
   getElapsedMs(): number {
     if (this.state === 'running' && this.startTime) {
       const startMs = new Date(this.startTime).getTime();
-      return Date.now() - startMs;
+      return Date.now() - startMs - this.totalPausedMs;
     }
     if (this.state === 'paused') {
       return this.pausedMs;
@@ -93,6 +96,8 @@ export class TimerEngine {
     this.tagIds = tagIds;
     this.startTime = session.start_time;
     this.pausedMs = 0;
+    this.totalPausedMs = 0;
+    this.pauseStartTime = null;
 
     this.startTicking();
     this.emit('stateChange', this.getStateData());
@@ -104,11 +109,13 @@ export class TimerEngine {
       throw new Error('Cannot pause: timer is not running');
     }
 
-    this.state = 'paused';
     this.pausedMs = this.getElapsedMs();
+    this.state = 'paused';
+    this.pauseStartTime = Date.now();
     this.stopTicking();
+    this.startIdleCheck();
 
-    this.sessionRepo.updateStatus(this.sessionId!, 'paused');
+    this.sessionRepo.updateStatus(this.sessionId!, 'paused', undefined, this.totalPausedMs);
     this.emit('stateChange', this.getStateData());
     return this.getStateData();
   }
@@ -119,6 +126,12 @@ export class TimerEngine {
     }
 
     this.state = 'running';
+    // Accumulate the pause duration into totalPausedMs
+    if (this.pauseStartTime !== null) {
+      this.totalPausedMs += Date.now() - this.pauseStartTime;
+      this.pauseStartTime = null;
+    }
+    this.stopIdleCheck();
     this.startTicking();
 
     this.sessionRepo.updateStatus(this.sessionId!, 'running');
@@ -133,8 +146,9 @@ export class TimerEngine {
 
     const endTime = formatLocalTime(new Date());
     this.stopTicking();
+    this.stopIdleCheck();
 
-    this.sessionRepo.updateStatus(this.sessionId!, 'completed', endTime);
+    this.sessionRepo.updateStatus(this.sessionId!, 'completed', endTime, this.totalPausedMs);
     this.emit('sessionCompleted', this.getStateData());
 
     const finalData = this.getStateData();
@@ -144,6 +158,8 @@ export class TimerEngine {
     this.tagIds = [];
     this.startTime = null;
     this.pausedMs = 0;
+    this.totalPausedMs = 0;
+    this.pauseStartTime = null;
 
     this.emit('stateChange', this.getStateData());
     return finalData;
@@ -163,7 +179,8 @@ export class TimerEngine {
       const endTime = formatLocalTime(cutoffDate);
 
       this.stopTicking();
-      this.sessionRepo.updateStatus(this.sessionId!, 'timeout', endTime);
+      this.stopIdleCheck();
+      this.sessionRepo.updateStatus(this.sessionId!, 'timeout', endTime, this.totalPausedMs);
 
       const data = this.getStateData();
       this.emit('timeout', data);
@@ -175,6 +192,8 @@ export class TimerEngine {
       this.tagIds = [];
       this.startTime = null;
       this.pausedMs = 0;
+      this.totalPausedMs = 0;
+      this.pauseStartTime = null;
 
       this.emit('stateChange', this.getStateData());
       return data;
@@ -185,21 +204,20 @@ export class TimerEngine {
 
   // Handle idle reminder — check if paused for too long
   checkIdleReminder(): boolean {
-    if (this.state !== 'paused') return false;
+    if (this.state !== 'paused' || this.pauseStartTime === null) return false;
 
     const reminderMinutes = this.settingsRepo.getNumber('idle_reminder_minutes', 30);
-    const pausedDurationMs = this.pausedMs;
-    const elapsedSincePauseMs = Date.now() - new Date(this.startTime!).getTime() - pausedDurationMs;
-    // Actually we need the time since last pause event. Let's use pause time tracking.
-    // For simplicity, just check if elapsedMs has been static for the reminder duration.
-    // This is called periodically — the timer engine knows it's been paused.
+    const reminderMs = reminderMinutes * 60 * 1000;
+    const pauseDurationMs = Date.now() - this.pauseStartTime;
 
-    // Simpler: check if pausedMs (the duration when paused) is >= threshold
-    // But we need to know how long it's been actually paused, not the total duration.
-    // Let's use a different approach: track pauseStartTime
-    // For now we'll rely on the tick to handle this — the tick checks pause duration.
+    if (pauseDurationMs >= reminderMs) {
+      this.emit('idleReminder', this.getStateData());
+      // Stop the idle check after firing once to avoid repeated reminders
+      this.stopIdleCheck();
+      return true;
+    }
 
-    return false; // Detailed tracking done in tick handler via pauseStartTime
+    return false;
   }
 
   // Recovery on app start — check for dangling sessions
@@ -214,13 +232,18 @@ export class TimerEngine {
 
     const startMs = new Date(running.start_time).getTime();
     const nowMs = Date.now();
-    const elapsedMs = nowMs - startMs;
 
     const thresholdMinutes = this.settingsRepo.getNumber('timeout_threshold_minutes', 240);
     const thresholdMs = thresholdMinutes * 60 * 1000;
 
-    if (elapsedMs >= thresholdMs) {
-      // Auto-truncate
+    // For paused sessions, use the saved duration_ms (which was correctly recorded at pause time).
+    // For running sessions, wall-clock elapsed is the best we can do without pause history.
+    const actualElapsedMs = running.status === 'paused'
+      ? (running.duration_ms ?? 0)
+      : (nowMs - startMs);
+
+    if (actualElapsedMs >= thresholdMs) {
+      // Auto-truncate: use the actual study time as the elapsed, cutoff at threshold
       const cutoffDate = new Date(startMs + thresholdMs);
       this.sessionRepo.updateStatus(running.id, 'timeout', formatLocalTime(cutoffDate));
       return {
@@ -241,7 +264,7 @@ export class TimerEngine {
         id: running.id,
         content: running.content,
         startTime: running.start_time,
-        elapsedMs,
+        elapsedMs: actualElapsedMs,
         isTimeout: false,
       },
     };
@@ -265,6 +288,12 @@ export class TimerEngine {
     this.tagIds = (session.tags || []).map(t => t.id);
     this.startTime = session.start_time;
     this.pausedMs = 0;
+    // Set totalPausedMs so that getElapsedMs() starts from the saved duration_ms:
+    // getElapsedMs() = Date.now() - startMs - totalPausedMs = session.duration_ms
+    // => totalPausedMs = Date.now() - startMs - session.duration_ms
+    const startMs = new Date(session.start_time).getTime();
+    this.totalPausedMs = Math.max(0, Date.now() - startMs - (session.duration_ms ?? 0));
+    this.pauseStartTime = null;
 
     this.sessionRepo.updateStatus(sessionId, 'running');
     this.startTicking();
@@ -281,6 +310,18 @@ export class TimerEngine {
     if (this.intervalId) {
       clearInterval(this.intervalId);
       this.intervalId = null;
+    }
+  }
+
+  private startIdleCheck(): void {
+    if (this.idleCheckIntervalId) return;
+    this.idleCheckIntervalId = setInterval(() => this.checkIdleReminder(), 1000);
+  }
+
+  private stopIdleCheck(): void {
+    if (this.idleCheckIntervalId) {
+      clearInterval(this.idleCheckIntervalId);
+      this.idleCheckIntervalId = null;
     }
   }
 

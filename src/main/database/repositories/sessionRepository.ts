@@ -49,24 +49,24 @@ export class SessionRepository {
     return this.getById(sessionId)!;
   }
 
-  updateStatus(id: number, status: SessionStatus, endTime?: string): StudySession | undefined {
+  updateStatus(id: number, status: SessionStatus, endTime?: string, pauseMs?: number): StudySession | undefined {
     if (endTime) {
       const session = this.getById(id);
       if (!session) return undefined;
       const startMs = new Date(session.start_time).getTime();
       const endMs = new Date(endTime).getTime();
-      const durationMs = Math.max(0, endMs - startMs);
+      const durationMs = Math.max(0, endMs - startMs - (pauseMs ?? 0));
 
       this.db.prepare(
         'UPDATE study_sessions SET status = ?, end_time = ?, duration_ms = ? WHERE id = ?'
       ).run(status, endTime, durationMs, id);
     } else if (status === 'paused') {
-      // Save current duration when pausing
+      // Save current duration when pausing, accounting for accumulated pause time
       const session = this.getById(id);
       if (!session) return undefined;
       const startMs = new Date(session.start_time).getTime();
       const nowMs = Date.now();
-      const durationMs = Math.max(0, nowMs - startMs);
+      const durationMs = Math.max(0, nowMs - startMs - (pauseMs ?? 0));
 
       this.db.prepare(
         'UPDATE study_sessions SET status = ?, duration_ms = ? WHERE id = ?'
